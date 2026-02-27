@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { createChallenge, getChallenges, joinChallenge, joinByInviteCode, getLeaderboard, getMyChallenges } from '../controllers/challengeController.js';
+import { createChallenge, getChallenges, joinChallenge, joinByInviteCode, getLeaderboard, getMyChallenges, logChallengeProgress } from '../controllers/challengeController.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
 
 const router = Router();
@@ -13,6 +13,7 @@ router.post('/', createChallenge);
 router.post('/join-by-code', joinByInviteCode);
 
 router.post('/:challengeId/join', joinChallenge);
+router.post('/:challengeId/log', logChallengeProgress);
 router.get('/:challengeId/leaderboard', getLeaderboard);
 
 

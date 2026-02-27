@@ -63,7 +63,7 @@ export const getChallenges = async (req, res) => {
   try {
     const userId = req.user.id;
 
-    // Get challenges user created OR joined
+    // Get ALL challenge IDs this user is a participant of
     const { data: participations } = await supabase
       .from('challenge_participants')
       .select('challenge_id')
@@ -71,31 +71,24 @@ export const getChallenges = async (req, res) => {
 
     const joinedIds = participations?.map(p => p.challenge_id) || [];
 
-    // Get challenges created by user
-    const { data: created } = await supabase
-      .from('challenges')
-      .select('*')
-      .eq('creator_id', userId)
-      .order('created_at', { ascending: false });
+    // ← Only fetch challenges where user is a participant OR creator
+    // NOT all challenges from any creator they happen to share
+    let challenges = [];
 
-    // Get challenges user joined (but didn't create)
-    let joined = [];
     if (joinedIds.length > 0) {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('challenges')
         .select('*')
-        .in('id', joinedIds)
-        .neq('creator_id', userId) // ← exclude own challenges (already fetched)
+        .in('id', joinedIds)  // ← ONLY joined challenge IDs, nothing else
         .order('created_at', { ascending: false });
-      joined = data || [];
-    }
 
-    // Merge — own challenges first, then joined ones
-    const allChallenges = [...(created || []), ...joined];
+      if (error) return res.status(400).json({ error: error.message });
+      challenges = data || [];
+    }
 
     // Add invite codes + participant counts
     const challengesWithMeta = await Promise.all(
-      allChallenges.map(async (c) => {
+      challenges.map(async (c) => {
         const { data: invite } = await supabase
           .from('challenge_invites')
           .select('invite_code')
@@ -111,7 +104,7 @@ export const getChallenges = async (req, res) => {
           ...c,
           invite_code:       invite?.invite_code || null,
           participant_count: count || 0,
-          is_owner:          c.creator_id === userId, // ← flag for UI
+          is_owner:          c.creator_id === userId,
         };
       })
     );
@@ -183,7 +176,87 @@ export const joinChallenge = async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 };
+// ─── Log Challenge Progress ───────────────────────────────
+export const logChallengeProgress = async (req, res) => {
+  try {
+    const { challengeId } = req.params;
+    const userId  = req.user.id;
+    const today   = new Date().toISOString().split('T')[0];
 
+    // Verify user is a participant
+    const { data: participant } = await supabase
+      .from('challenge_participants')
+      .select('user_id')
+      .eq('challenge_id', challengeId)
+      .eq('user_id', userId)
+      .single();
+
+    if (!participant) {
+      return res.status(403).json({ error: 'You are not a participant of this challenge' });
+    }
+
+    // Check if already logged today
+    const { data: existingLog } = await supabase
+      .from('challenge_logs')
+      .select('id, value')
+      .eq('challenge_id', challengeId)
+      .eq('user_id', userId)
+      .eq('log_date', today)
+      .maybeSingle();
+
+    // Get challenge target
+    const { data: challenge } = await supabase
+      .from('challenges')
+      .select('target_value, unit')
+      .eq('id', challengeId)
+      .single();
+
+    const targetValue = challenge?.target_value || 1;
+    const newValue    = (existingLog?.value || 0) + 1;
+    const isCompleted = newValue >= targetValue;
+
+    let log, error;
+
+    if (existingLog) {
+      // Update existing log
+      const result = await supabase
+        .from('challenge_logs')
+        .update({ value: newValue, completed: isCompleted })
+        .eq('id', existingLog.id)
+        .select()
+        .single();
+      log   = result.data;
+      error = result.error;
+    } else {
+      // Insert new log
+      const result = await supabase
+        .from('challenge_logs')
+        .insert({
+          challenge_id: challengeId,
+          user_id:      userId,
+          log_date:     today,
+          value:        newValue,
+          completed:    isCompleted,
+        })
+        .select()
+        .single();
+      log   = result.data;
+      error = result.error;
+    }
+
+    if (error) return res.status(400).json({ error: error.message });
+
+    res.json({
+      message:      isCompleted ? 'Challenge completed for today! 🎉' : 'Progress logged!',
+      value:        newValue,
+      target:       targetValue,
+      completed:    isCompleted,
+      log,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
 // ─── Get Leaderboard ──────────────────────────────────────
 export const getLeaderboard = async (req, res) => {
   try {
@@ -203,9 +276,6 @@ export const getLeaderboard = async (req, res) => {
     if (pError) return res.status(400).json({ error: pError.message });
     if (!participants || participants.length === 0) return res.json([]);
 
-    const challengeStart = challenge?.created_at?.split('T')[0];
-    const today          = new Date().toISOString().split('T')[0];
-
     const leaderboard = await Promise.all(
       participants.map(async (p) => {
 
@@ -215,51 +285,33 @@ export const getLeaderboard = async (req, res) => {
           .eq('id', p.user_id)
           .single();
 
-        // Get habits matching challenge category
-        const { data: habits } = await supabase
-          .from('habits')
-          .select('id, name, target_value')
-          .eq('user_id',  p.user_id)
-          .eq('category', challenge?.category || 'fitness');
+        // ← Read from challenge_logs directly
+        const { data: logs } = await supabase
+          .from('challenge_logs')
+          .select('log_date, value, completed')
+          .eq('challenge_id', challengeId)
+          .eq('user_id', p.user_id);
 
-        let score          = 0;
-        let completionRate = 0;
-        let completedDays  = 0;
+        const totalLogs      = logs?.length || 0;
+        const completedLogs  = logs?.filter(l => l.completed).length || 0;
+        const score          = logs?.reduce((sum, l) => sum + (Number(l.value) || 0), 0) || 0;
+        const completedDays  = new Set(logs?.filter(l => l.completed).map(l => l.log_date) || []).size;
+        const completionRate = totalLogs > 0
+          ? Math.round((completedLogs / totalLogs) * 100)
+          : 0;
 
-        if (habits && habits.length > 0) {
-          const habitIds = habits.map(h => h.id);
-
-          const { data: logs } = await supabase
-            .from('habit_logs')
-            .select('habit_id, log_date, completed, value')
-            .in('habit_id', habitIds)
-            .gte('log_date', challengeStart || today)
-            .lte('log_date', today);
-
-          const totalLogs     = logs?.length                          || 0;
-          const completedLogs = logs?.filter(l => l.completed).length || 0;
-
-          // Score = total value logged
-          score = logs?.reduce((sum, l) => sum + (Number(l.value) || 0), 0) || 0;
-
-          // Completed days = unique dates with at least one completion
-          const completedDates = new Set(
-            logs?.filter(l => l.completed).map(l => l.log_date) || []
-          );
-          completedDays = completedDates.size;
-
-          completionRate = totalLogs > 0
-            ? Math.round((completedLogs / totalLogs) * 100)
-            : 0;
-        }
+        // Check if logged today
+        const today    = new Date().toISOString().split('T')[0];
+        const todayLog = logs?.find(l => l.log_date === today);
 
         return {
-          userId: p.user_id,
-          name:   profile?.name || profile?.email?.split('@')[0] || 'User',
+          userId:         p.user_id,
+          name:           profile?.name || profile?.email?.split('@')[0] || 'User',
           score,
           completionRate,
           completedDays,
-          joinedAt: p.joined_at,
+          todayValue:     todayLog?.value    || 0,
+          todayCompleted: todayLog?.completed || false,
         };
       })
     );
